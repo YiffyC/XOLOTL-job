@@ -1,0 +1,119 @@
+name: Campagne XOLOTL (calcul distribue)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cibles:
+        description: 'Cibles a traiter (TIC separes par des virgules), ex: TIC 348839788,TIC 141527965'
+        required: true
+      periodes:
+        description: 'Periodes testees en jours, separees par des espaces'
+        required: false
+        default: '20 30 50 80'
+      profondeurs:
+        description: 'Profondeurs testees en ppm, separees par des espaces'
+        required: false
+        default: '300 500 1000 3000'
+      essais:
+        description: 'Essais par cellule periode x profondeur'
+        required: false
+        default: '1'
+      max_parallele:
+        description: 'Nombre de cibles traitees en simultane (plafond GitHub : ~20)'
+        required: false
+        default: '8'
+
+env:
+  LXC_HOST: 100.100.221.79
+  LXC_USER: ycpk
+  LXC_PATH: /var/www/ycpk/xolotl
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - name: Generer la matrice de cibles
+        id: gen
+        env:
+          CIBLES: ${{ github.event.inputs.cibles }}
+        run: |
+          python3 -c "
+          import json, os
+          cibles = [c.strip() for c in os.environ['CIBLES'].split(',') if c.strip()]
+          print('matrix=' + json.dumps(cibles))
+          " >> "$GITHUB_OUTPUT"
+
+  traiter:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJson(github.event.inputs.max_parallele) }}
+      matrix:
+        tic: ${{ fromJson(needs.setup.outputs.matrix) }}
+    steps:
+      - name: Rejoindre le tailnet
+        uses: tailscale/github-action@v2
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+          tags: tag:ci
+
+      - name: Configurer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Installer la cle SSH de deploiement
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.LXC_SSH_KEY }}" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -H "$LXC_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Recuperer le code depuis le LXC
+        run: |
+          rsync -az -e "ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=accept-new" \
+            "$LXC_USER@$LXC_HOST:$LXC_PATH/chasse_transits.py" \
+            "$LXC_USER@$LXC_HOST:$LXC_PATH/test_injection_recuperation.py" \
+            "$LXC_USER@$LXC_HOST:$LXC_PATH/balayage_injection_cvz.py" \
+            "$LXC_USER@$LXC_HOST:$LXC_PATH/requirements.txt" \
+            ./
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Installer les dependances
+        run: pip install -r requirements.txt
+
+      - name: Calculer (une cible)
+        run: |
+          python balayage_injection_cvz.py "${{ matrix.tic }}" \
+            --periodes ${{ github.event.inputs.periodes }} \
+            --profondeurs ${{ github.event.inputs.profondeurs }} \
+            --essais ${{ github.event.inputs.essais }} \
+            --pmin 15 --pmax 100 --fenetre 2161 --forme trapeze \
+            --masquer-bords --exiger-nb-transits-min 2 --parallele 1 \
+            --sortie resultats
+
+      - name: Renvoyer les resultats vers le LXC
+        if: always()
+        run: |
+          TIC_SAFE=$(echo "${{ matrix.tic }}" | tr -cd '[:alnum:]')
+          ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=accept-new "$LXC_USER@$LXC_HOST" \
+            "mkdir -p $LXC_PATH/resultats_entrants/$TIC_SAFE"
+          rsync -az -e "ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=accept-new" \
+            resultats/ "$LXC_USER@$LXC_HOST:$LXC_PATH/resultats_entrants/$TIC_SAFE/"
+
+      - name: Publier aussi comme artifact (filet de securite)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resultats-${{ strategy.job-index }}
+          path: resultats/
+          retention-days: 7
