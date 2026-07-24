@@ -4,8 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       cibles:
-        description: 'Cibles a traiter (TIC separes par des virgules), ex: TIC 348839788,TIC 141527965'
-        required: true
+        description: 'Cibles EN CLAIR (TIC separes par des virgules) -- visibles publiquement dans les logs/inputs. Laisser vide si vous utilisez "jetons".'
+        required: false
+        default: ''
+      jetons:
+        description: 'Jetons ANONYMISES (separes par des virgules) -- resolus en prive sur le LXC, jamais affiches publiquement.'
+        required: false
+        default: ''
       periodes:
         description: 'Periodes testees en jours, separees par des espaces'
         required: false
@@ -34,15 +39,24 @@ jobs:
     outputs:
       matrix: ${{ steps.gen.outputs.matrix }}
     steps:
-      - name: Generer la matrice de cibles
+      - name: Generer la matrice de cibles (clair + anonymise)
         id: gen
         env:
           CIBLES: ${{ github.event.inputs.cibles }}
+          JETONS: ${{ github.event.inputs.jetons }}
         run: |
           python3 -c "
           import json, os
-          cibles = [c.strip() for c in os.environ['CIBLES'].split(',') if c.strip()]
-          print('matrix=' + json.dumps(cibles))
+          entrees = []
+          cibles = [c.strip() for c in os.environ.get('CIBLES','').split(',') if c.strip()]
+          jetons = [j.strip() for j in os.environ.get('JETONS','').split(',') if j.strip()]
+          for c in cibles:
+              entrees.append({'cible': c, 'anonyme': 'false'})
+          for j in jetons:
+              entrees.append({'cible': j, 'anonyme': 'true'})
+          if not entrees:
+              raise SystemExit('Aucune cible ni jeton fourni')
+          print('matrix=' + json.dumps(entrees))
           " >> "$GITHUB_OUTPUT"
 
   traiter:
@@ -53,7 +67,7 @@ jobs:
       fail-fast: false
       max-parallel: ${{ fromJson(github.event.inputs.max_parallele) }}
       matrix:
-        tic: ${{ fromJson(needs.setup.outputs.matrix) }}
+        include: ${{ fromJson(needs.setup.outputs.matrix) }}
     steps:
       - name: Rejoindre le tailnet
         uses: tailscale/github-action@v2
@@ -92,29 +106,47 @@ jobs:
       - name: Installer les dependances
         run: pip install -r requirements.txt
 
-      - name: Calculer (une cible)
+      - name: Calculer (une cible, clair ou anonymise)
         run: |
-          python balayage_injection_cvz.py "${{ matrix.tic }}" \
-            --periodes ${{ github.event.inputs.periodes }} \
-            --profondeurs ${{ github.event.inputs.profondeurs }} \
-            --essais ${{ github.event.inputs.essais }} \
-            --pmin 15 --pmax 100 --fenetre 2161 --forme trapeze \
-            --masquer-bords --exiger-nb-transits-min 2 --parallele 1 \
-            --sortie resultats
+          set -eo pipefail
+          if [ "${{ matrix.anonyme }}" = "true" ]; then
+            TIC=$(ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=accept-new "$LXC_USER@$LXC_HOST" \
+              "cd $LXC_PATH && .venv/bin/python resoudre_jeton.py '${{ matrix.cible }}'")
+            if [ -z "$TIC" ]; then
+              echo "Jeton inconnu ou expire"
+              exit 1
+            fi
+            python balayage_injection_cvz.py "$TIC" \
+              --periodes ${{ github.event.inputs.periodes }} \
+              --profondeurs ${{ github.event.inputs.profondeurs }} \
+              --essais ${{ github.event.inputs.essais }} \
+              --pmin 15 --pmax 100 --fenetre 2161 --forme trapeze \
+              --masquer-bords --exiger-nb-transits-min 2 --parallele 1 \
+              --sortie resultats > calcul.log 2>&1
+            echo "Calcul termine (cible anonymisee, detail non affiche ici)"
+          else
+            python balayage_injection_cvz.py "${{ matrix.cible }}" \
+              --periodes ${{ github.event.inputs.periodes }} \
+              --profondeurs ${{ github.event.inputs.profondeurs }} \
+              --essais ${{ github.event.inputs.essais }} \
+              --pmin 15 --pmax 100 --fenetre 2161 --forme trapeze \
+              --masquer-bords --exiger-nb-transits-min 2 --parallele 1 \
+              --sortie resultats
+          fi
 
       - name: Renvoyer les resultats vers le LXC
         if: always()
         run: |
-          TIC_SAFE=$(echo "${{ matrix.tic }}" | tr -cd '[:alnum:]')
+          if [ "${{ matrix.anonyme }}" = "true" ]; then
+            DEST="${{ matrix.cible }}"
+          else
+            DEST=$(echo "${{ matrix.cible }}" | tr -cd '[:alnum:]')
+          fi
           ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=accept-new "$LXC_USER@$LXC_HOST" \
-            "mkdir -p $LXC_PATH/resultats_entrants/$TIC_SAFE"
+            "mkdir -p $LXC_PATH/resultats_entrants/$DEST"
           rsync -az -e "ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=accept-new" \
-            resultats/ "$LXC_USER@$LXC_HOST:$LXC_PATH/resultats_entrants/$TIC_SAFE/"
-
-      - name: Publier aussi comme artifact (filet de securite)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: resultats-${{ strategy.job-index }}
-          path: resultats/
-          retention-days: 7
+            resultats/ "$LXC_USER@$LXC_HOST:$LXC_PATH/resultats_entrants/$DEST/" || true
+          if [ -f calcul.log ]; then
+            rsync -az -e "ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=accept-new" \
+              calcul.log "$LXC_USER@$LXC_HOST:$LXC_PATH/resultats_entrants/$DEST/"
+          fi
